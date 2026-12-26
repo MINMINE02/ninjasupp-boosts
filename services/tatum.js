@@ -1,5 +1,8 @@
 'use strict';
 
+const { ltcAddress } = require('../utils/ltcAddress');
+const { sweep } = require('../utils/ltcSweep');
+
 /**
  * TatumService
  * ------------
@@ -127,23 +130,8 @@ class TatumService {
 
   /** Derive the deposit address for a given index. */
   async getAddress(index) {
-    // Une adresse dérivée d'un xpub + index ne change jamais : on la garde.
-    return this._cached(
-      this._addressCache, Number(index), Infinity,
-      async () => {
-        const data = await this._request(`/litecoin/address/${this.xpub}/${index}`);
-        return data.address;
-      }
-    );
-  }
-
-  /** Get the private key for an index (needed to forward funds). */
-  async getPrivateKey(index) {
-    const data = await this._request('/litecoin/wallet/priv', {
-      method: 'POST',
-      body: { index: Number(index), mnemonic: this.mnemonic },
-    });
-    return data.key;
+    // Calculée localement : Tatum a fermé la dérivation xpub sur son plan gratuit.
+    return ltcAddress(this.xpub, Number(index));
   }
 
   /**
@@ -167,30 +155,17 @@ class TatumService {
 
 
   /**
-   * Forward the given amount of LTC from a derived deposit address to the
-   * configured main address. Returns { txId }.
+   * Forward everything sitting on a deposit address to the main address.
+   * Signed locally (see utils/ltcSweep.js). Returns { txId }.
    */
-  async forwardToMain(index, amountLtc) {
-    const [fromAddress, privateKey] = await Promise.all([
-      this.getAddress(index),
-      this.getPrivateKey(index),
-    ]);
-
-    const value = Number(amountLtc) - Number(this.forwardFee);
-    if (!(value > 0)) {
-      throw new Error('Amount too small to forward after fee');
-    }
-
-    const data = await this._request('/litecoin/transaction', {
-      method: 'POST',
-      body: {
-        fromAddress: [{ address: fromAddress, privateKey }],
-        to: [{ address: this.mainAddress, value: Number(value.toFixed(8)) }],
-        fee: this.forwardFee,
-        changeAddress: this.mainAddress,
-      },
+  async forwardToMain(index) {
+    return sweep({
+      mnemonic: this.mnemonic,
+      xpub: this.xpub,
+      index: Number(index),
+      toAddress: this.mainAddress.trim(),
+      feeLtc: this.forwardFee,
     });
-    return { txId: data.txId || data.txHash || null };
   }
 
   /**
