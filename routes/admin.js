@@ -5,6 +5,7 @@ const express = require('express');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const supabase = require('../config/supabase');
+const { changeBalance } = require('../utils/balance');
 const { fetchAll, listParams, applyListFilters, PAGE_SIZE } = require('../utils/stockExport');
 const { requireAuth, requireAdmin, signToken, JWT_SECRET } = require('../middleware/auth');
 const { asyncHandler, generateKeyCode, parseCredentialList, extractToken, formatCredential } = require('../utils/helpers');
@@ -673,17 +674,8 @@ router.patch(
 
     if (!user) return res.status(404).json({ error: 'User not found' });
 
-    // 4dp, not 2 — the existing balance may carry fractions of a cent from
-    // $0.015 captcha charges, and rounding the sum to cents would erase them.
-    const newBalance = Math.max(0, Number((Number(user.balance || 0) + amount).toFixed(4)));
-    const { data: updated, error } = await supabase
-      .from('users')
-      .update({ balance: newBalance })
-      .eq('id', user.id)
-      .select('id, username, balance')
-      .single();
-
-    if (error) throw error;
+    const { after } = await changeBalance(user.id, amount);
+    const updated = { id: user.id, username: user.username, balance: after };
 
     res.json({
       message: `${amount > 0 ? 'Added' : 'Removed'} $${Math.abs(amount).toFixed(2)} ${amount > 0 ? 'to' : 'from'} ${updated.username}`,
