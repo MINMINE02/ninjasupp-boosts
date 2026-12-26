@@ -2,6 +2,7 @@
 
 const express = require('express');
 const supabase = require('../config/supabase');
+const { changeBalance } = require('../utils/balance');
 const {
   asyncHandler,
   parseInviteCode,
@@ -832,11 +833,7 @@ async function billOwner(ownerId, boosts) {
   const price = Number(o?.boost_price) || 0;
   if (price > 0 && boosts > 0) {
     const due = Number((boosts * price).toFixed(4));
-    const bal = Number(o.balance) || 0;
-    await supabase
-      .from('users')
-      .update({ balance: Number(Math.max(0, bal - due).toFixed(4)) })
-      .eq('id', ownerId);
+    await changeBalance(ownerId, -due);
   }
 }
 
@@ -1092,22 +1089,9 @@ async function syncJob(job) {
     const actualCost = Math.max(chargedCost, Number((processedCount * captchaCost).toFixed(4)));
     const delta = Number((actualCost - chargedCost).toFixed(4));
     if (delta > 0) {
-      const { data: u } = await supabase
-        .from('users')
-        .select('balance')
-        .eq('id', job.user_id)
-        .single();
-      const bal = Number(u?.balance ?? 0);
-      const debit = Math.min(delta, bal);
-      if (debit > 0) {
-        // Keep full precision — rounding to cents would eat fractions of a
-        // cent on every $0.015 captcha charge.
-        await supabase
-          .from('users')
-          .update({ balance: Number((bal - debit).toFixed(4)) })
-          .eq('id', job.user_id);
-        chargedCost = Number((chargedCost + debit).toFixed(4));
-      }
+      const { before, after } = await changeBalance(job.user_id, -delta);
+      // Keep full precision: each captcha charge is a fraction of a cent.
+      chargedCost = Number((chargedCost + before - after).toFixed(4));
     }
   }
 
