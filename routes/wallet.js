@@ -6,6 +6,7 @@ const supabase = require('../config/supabase');
 const { requireAuth } = require('../middleware/auth');
 const { asyncHandler } = require('../utils/helpers');
 const TatumService = require('../services/tatum');
+const { changeBalance } = require('../utils/balance');
 
 const router = express.Router();
 const tatum = new TatumService();
@@ -95,40 +96,46 @@ async function createDeposit(userId, usdAmount) {
   }
   const ltcAmount = Number((usdAmount / rate).toFixed(8));
 
-  // Next derivation index = max existing + 1 (falling back to the start).
-  const { data: last } = await supabase
-    .from('deposits')
-    .select('derivation_index')
-    .order('derivation_index', { ascending: false })
-    .limit(1)
-    .maybeSingle();
-
-  const index = last ? Number(last.derivation_index) + 1 : tatum.startIndex;
-
+  // Next derivation index = max existing + 1. If another request takes it first
+  // (unique index on deposits.derivation_index), try again with the next one.
   let address;
-  try {
-    address = await tatum.getAddress(index);
-  } catch (err) {
-    console.error('[wallet] address:', err.message);
-    throw fail(502, 'Top-up is temporarily unavailable. Please try again in a few minutes.');
+  let deposit;
+  for (let attempt = 0; ; attempt += 1) {
+    const { data: last, error: lastError } = await supabase
+      .from('deposits')
+      .select('derivation_index')
+      .order('derivation_index', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (lastError) throw lastError;
+
+    const index = last ? Number(last.derivation_index) + 1 : tatum.startIndex;
+
+    try {
+      address = await tatum.getAddress(index);
+    } catch (err) {
+      console.error('[wallet] address:', err.message);
+      throw fail(502, 'Top-up is temporarily unavailable. Please try again in a few minutes.');
+    }
+
+    const { data, error } = await supabase
+      .from('deposits')
+      .insert({
+        user_id: userId,
+        currency: CURRENCY,
+        address,
+        derivation_index: index,
+        amount: ltcAmount,
+        usd_amount: usdAmount,
+        rate,
+        status: 'pending',
+      })
+      .select('*')
+      .single();
+
+    if (!error) { deposit = data; break; }
+    if (error.code !== '23505' || attempt >= 4) throw error;
   }
-
-  const { data: deposit, error } = await supabase
-    .from('deposits')
-    .insert({
-      user_id: userId,
-      currency: CURRENCY,
-      address,
-      derivation_index: index,
-      amount: ltcAmount,
-      usd_amount: usdAmount,
-      rate,
-      status: 'pending',
-    })
-    .select('*')
-    .single();
-
-  if (error) throw error;
 
   // Best-effort webhook subscription so we get notified automatically.
   try {
@@ -204,7 +211,7 @@ router.get(
       .limit(50);
 
     const synced = await Promise.all(
-      (data || []).map((d) => (d.status === 'pending' ? processDeposit(d).catch(() => d) : d))
+      (data || []).map((d) => processDeposit(d).catch(() => d))
     );
 
     res.json({ deposits: synced.map(mapDeposit) });
@@ -239,6 +246,8 @@ router.post(
 // Core: check the chain for a deposit, credit the user and forward funds.
 // ---------------------------------------------------------------------------
 async function processDeposit(deposit) {
+  // Paid but not forwarded yet (earlier failure): try again.
+  if (deposit.status === 'completed' && !deposit.forwarded) return forwardDeposit(deposit);
   if (deposit.status !== 'pending') return deposit;
 
   let balance;
@@ -292,15 +301,11 @@ async function processDeposit(deposit) {
   }
   const creditUsd = Number((received * rate).toFixed(2));
 
-  const { data: user } = await supabase
-    .from('users')
-    .select('balance')
-    .eq('id', deposit.user_id)
-    .single();
-  // 4dp, not 2 — the existing balance may carry fractions of a cent from
-  // $0.015 captcha charges, and rounding the sum to cents would erase them.
-  const newBalance = Number((Number(user?.balance ?? 0) + creditUsd).toFixed(4));
-  await supabase.from('users').update({ balance: newBalance }).eq('id', deposit.user_id);
+  try {
+    await changeBalance(deposit.user_id, creditUsd);
+  } catch (err) {
+    console.error(`[wallet] CREDIT FAILED: deposit ${deposit.id}, user ${deposit.user_id}, $${creditUsd}:`, err.message);
+  }
 
   // A shop order was waiting for this payment: finish it now that the wallet is credited.
   try {
@@ -309,24 +314,25 @@ async function processDeposit(deposit) {
     console.error('[wallet] shop order for deposit', deposit.id, 'failed:', err.message);
   }
 
-  // Forward the funds to the main address (best-effort).
-  let result = completed;
-  if (tatum.canForward()) {
-    try {
-      const { txId } = await tatum.forwardToMain(deposit.derivation_index, received);
-      const { data: fwd } = await supabase
-        .from('deposits')
-        .update({ forwarded: true, forward_tx_id: txId })
-        .eq('id', deposit.id)
-        .select('*')
-        .single();
-      result = fwd || completed;
-    } catch (err) {
-      console.warn('[wallet] forwarding failed for deposit', deposit.id, err.message);
-    }
-  }
+  return forwardDeposit(completed);
+}
 
-  return result;
+// Sends the funds to the main address (best-effort, retried on the next check).
+async function forwardDeposit(deposit) {
+  if (!tatum.canForward()) return deposit;
+  try {
+    const { txId } = await tatum.forwardToMain(deposit.derivation_index);
+    const { data: fwd } = await supabase
+      .from('deposits')
+      .update({ forwarded: true, forward_tx_id: txId })
+      .eq('id', deposit.id)
+      .select('*')
+      .single();
+    return fwd || deposit;
+  } catch (err) {
+    console.warn('[wallet] forwarding failed for deposit', deposit.id, err.message);
+    return deposit;
+  }
 }
 
 module.exports = router;
